@@ -316,87 +316,301 @@ if (SandboxClassUtils.isComeFromSandboxFamily(internalClassName, loader)) {
 
 ## 四、Spy 间谍机制——Bootstrap 与 Core 的桥梁
 
-### 4.1 为什么需要 Spy？（用一个矛盾说清楚）
+### 4.1 先从一个具体问题出发
 
-```
-矛盾：
-  - 被增强的应用类 → 由 AppClassLoader 加载
-  - Sandbox Core（EventListenerHandler）→ 在 SandboxClassLoader 中
-  - AppClassLoader 看不到 SandboxClassLoader 中的类！
-  
-  字节码织入时，需要在应用类的方法入口插入一行调用，调谁？
-  → 调不了 EventListenerHandler（不可见）
-  → 只能调一个「所有人都看得到」的类
-
-解决：
-  → 在 BootstrapClassLoader 中放一个 Spy 类
-  → BootstrapClassLoader 是所有 ClassLoader 的祖先，所有人都能看到
-  → 字节码调 Spy.spyMethodOnBefore()
-  → Spy 内部通过 Map<namespace, SpyHandler> 转发给 EventListenerHandler
-```
-
-> **面试口述**：「Spy 是整个架构的关键中间人。它解决了不同 ClassLoader 之间不可见的问题。把 Spy 放到 Bootstrap 是因为 Bootstrap 是 ClassLoader 树的根节点，对所有子加载器可见。」
-
-### 4.2 Spy 包名以 `java.` 开头的原因
+假设你的应用有这么一个类：
 
 ```java
-package java.com.alibaba.jvm.sandbox.spy;
+// 你的业务代码，由 AppClassLoader 加载
+public class UserService {
+    public String getUser(int id) {
+        return db.query(id);
+    }
+}
 ```
 
-> 这不是拼写错误！是刻意为之。在阿里内部的 CloudEngine 环境中，类查找只能向上找 `java.` 开头的包。这个 hack 确保了 Spy 在极端受限的自定义 ClassLoader 中也能被找到。
+Sandbox 想在 `getUser` 方法执行前**打印一行日志**。怎么做？
 
-### 4.3 Spy 核心方法一览
+**最直觉的想法**：用 ASM 在方法开头插一行代码：
 
-| 方法 | 返回值 | 触发时机 | 作用 |
-|------|--------|---------|------|
-| `spyMethodOnBefore(args, namespace, listenerId, ...)` | `Spy.Ret` | 方法入口 | 通知 BEFORE 事件，可改变流程 |
-| `spyMethodOnReturn(object, namespace, listenerId)` | `Spy.Ret` | 方法正常返回 | 通知 RETURN 事件，可改变流程 |
-| `spyMethodOnThrows(throwable, namespace, listenerId)` | `Spy.Ret` | 方法异常退出 | 通知 THROWS 事件，可改变流程 |
-| `spyMethodOnLine(lineNumber, namespace, listenerId)` | `void` | 执行到某行号 | 通知 LINE 事件 |
-| `spyMethodOnCallBefore(lineNumber, owner, name, ...)` | `void` | 调用子方法前 | 通知 CALL_BEFORE 事件 |
-| `spyMethodOnCallReturn(namespace, listenerId)` | `void` | 子方法正常返回 | 通知 CALL_RETURN 事件 |
-| `spyMethodOnCallThrows(throwException, namespace, ...)` | `void` | 子方法异常返回 | 通知 CALL_THROWS 事件 |
+```java
+public String getUser(int id) {
+    EventListenerHandler.notify("getUser被调用了", id);  // ← 插入这一行
+    return db.query(id);
+}
+```
 
-> 注意 BEFORE/RETURN/THROWS 返回 `Spy.Ret`（可以改流程），而 LINE/CALL 系列返回 void（只通知，不能改流程）。
+**但问题来了**：`EventListenerHandler` 这个类在 `SandboxClassLoader` 里面，`UserService` 在 `AppClassLoader` 里面。
 
-### 4.4 `Spy.Ret`——三种状态决定方法走向
+### 4.2 ClassLoader 可见性问题——用生活例子理解
+
+把 ClassLoader 想成**不同楼层**：
+
+```
+3楼 [BootstrapClassLoader]  住着: String.class, Object.class ...
+    ↑ 所有人都能上3楼找东西
+
+2楼 [AppClassLoader]        住着: UserService.class, 你的业务代码
+    ↑ 只能往上走到3楼，不能去隔壁
+
+隔壁楼 [SandboxClassLoader]  住着: EventListenerHandler.class, ASM, Jetty...
+    ← 2楼的人根本不知道隔壁楼的存在！
+```
+
+**核心矛盾**：你想在 `UserService`（2楼）的代码里插一行调用 `EventListenerHandler`（隔壁楼），但 2 楼的人根本**看不到隔壁楼**的任何类。
+
+编译器/JVM 会报错：`ClassNotFoundException: EventListenerHandler`
+
+### 4.3 Spy 的解决方案——装在 3 楼的"传话筒"
+
+既然 2 楼看不到隔壁楼，但**所有人都能看到 3 楼**（BootstrapClassLoader），那就在 3 楼放一个"传话筒"：
+
+```
+3楼 [BootstrapClassLoader]
+    住着: String, Object, ... 还有 Spy ← 新来的传话筒！
+
+2楼 [AppClassLoader]
+    UserService 调用 Spy.通知("getUser被调用了")  ← 2楼能看到3楼，所以能调！
+
+隔壁楼 [SandboxClassLoader]
+    EventListenerHandler 提前告诉 Spy: "有事叫我"  ← 隔壁楼启动时注册的
+```
+
+**具体工作流程**：
+
+```
+步骤1: Sandbox 启动时
+  隔壁楼的 EventListenerHandler 跑到3楼，告诉 Spy：
+  "我叫 handler-A，归 default 命名空间管，以后有事通过你找我"
+  → Spy 拿小本本记下来: { "default" → handler-A }
+
+步骤2: ASM 修改 UserService 的字节码
+  不是插入 "EventListenerHandler.notify()"  ← 这个2楼看不到
+  而是插入 "Spy.spyMethodOnBefore()"         ← 这个2楼能看到（Spy在3楼）
+
+步骤3: UserService.getUser() 被调用时
+  增强后的代码执行 Spy.spyMethodOnBefore("default", ...)
+  Spy 查小本本: "default" → handler-A
+  Spy 把消息转交给 handler-A（EventListenerHandler）
+  handler-A 再通知你写的模块
+```
+
+**一句话总结**：Spy 就是一个装在 3 楼（Bootstrap）的**传话筒**。2 楼（应用）对着传话筒喊，传话筒把消息转给隔壁楼（Sandbox Core）。
+
+### 4.4 对应到真实代码
+
+**步骤1：Spy 被塞进 BootstrapClassLoader**
+
+```java
+// AgentLauncher.install() 中的这一行：
+inst.appendToBootstrapClassLoaderSearch(
+    new JarFile(new File(getSandboxSpyJarPath(home)))
+);
+// 效果：sandbox-spy.jar 里的 Spy.class 现在住在3楼了
+```
+
+**步骤2：隔壁楼向 Spy 注册自己**
+
+```java
+// JvmSandbox 启动时执行：
+Spy.init("default", EventListenerHandler.getSingleton());
+
+// Spy 内部就是一个 Map：
+private static final ConcurrentHashMap<String, SpyHandler> namespaceSpyHandlerMap = ...;
+//  key = "default"
+//  value = EventListenerHandler 实例
+```
+
+**步骤3：增强后的字节码调用 Spy**
+
+原始方法：
+```java
+public String getUser(int id) {
+    return db.query(id);
+}
+```
+
+增强后（ASM 改写完毕后等效的 Java 代码）：
+```java
+public String getUser(int id) {
+    // ★ ASM 插入的代码：调用3楼的 Spy
+    Object[] args = new Object[]{ id };
+    Spy.Ret ret = Spy.spyMethodOnBefore(
+        args,          // 方法参数
+        "default",     // 命名空间（找哪个传话筒）
+        1001,          // 监听器ID（找哪个模块）
+        42,            // ClassLoader的ID
+        "com.example.UserService",  // 类名
+        "getUser",                  // 方法名
+        "(I)Ljava/lang/String;",    // 方法签名
+        this                        // this对象
+    );
+    // ★ 检查传话筒带回来的指令
+    if (ret.state == 1) return (String) ret.respond;  // 指令说"直接返回这个值"
+    if (ret.state == 2) throw (Throwable) ret.respond; // 指令说"抛这个异常"
+    // ret.state == 0：指令说"没事，继续"
+
+    return db.query(id);  // 原始代码
+}
+```
+
+**步骤4：Spy 内部的转发逻辑**
+
+```java
+// Spy.spyMethodOnBefore() 的实际代码（简化版）：
+public static Ret spyMethodOnBefore(Object[] args, String namespace, 
+                                     int listenerId, ...) {
+    // 4a. 防递归检查：如果 Spy 正在处理这个线程的事件，跳过
+    //     （防止 Sandbox 自己的代码触发无限循环）
+    Thread thread = Thread.currentThread();
+    if (selfCallBarrier.isEnter(thread)) {
+        return Ret.RET_NONE;  // "没事，继续"
+    }
+
+    // 4b. 标记"我正在处理这个线程的事件"
+    Node node = selfCallBarrier.enter(thread);
+    try {
+        // 4c. 查小本本：根据 namespace 找到对应的处理器
+        SpyHandler handler = namespaceSpyHandlerMap.get(namespace);
+        if (handler == null) return Ret.RET_NONE;
+
+        // 4d. 转交给 EventListenerHandler
+        return handler.handleOnBefore(listenerId, args, ...);
+    } finally {
+        // 4e. 标记"处理完了"
+        selfCallBarrier.exit(thread, node);
+    }
+}
+```
+
+### 4.5 Spy.Ret——传话筒带回来的"指令"
+
+Spy 调完 EventListenerHandler 后，会带回一个 `Ret` 对象给增强后的字节码。这个 Ret 里有一个 `state` 字段，告诉字节码接下来怎么做：
 
 ```java
 public static class Ret {
-    public static final int RET_STATE_NONE   = 0;  // 继续执行原方法
-    public static final int RET_STATE_RETURN = 1;  // 立即返回 respond
-    public static final int RET_STATE_THROWS = 2;  // 立即抛出 respond
-
-    public final int state;      // 上面三个值之一
-    public final Object respond; // 返回值 或 Throwable
+    public final int state;
+    public final Object respond;
 }
 ```
 
-> **类比**：Ret 就像一个"指令信封"，字节码拆开信封看 state：
-> - state=0：「没事，你继续」
-> - state=1：「别做了，用这个值直接返回」
-> - state=2：「别做了，把这个异常抛出去」
+| state 值 | 含义 | 字节码会怎么做 | 什么时候产生 |
+|----------|------|--------------|-------------|
+| `0` (NONE) | "没事，继续执行原方法" | 往下走，执行原方法体 | 模块只是记录了日志，没做特殊操作 |
+| `1` (RETURN) | "别执行原方法了，直接返回这个值" | 拿 respond 当返回值，执行 return | 模块调了 `ProcessControlException.throwReturnImmediately("mock")` |
+| `2` (THROWS) | "别执行原方法了，抛这个异常" | 把 respond 转成 Throwable，执行 throw | 模块调了 `ProcessControlException.throwThrowsImmediately(new XXException())` |
 
-### 4.5 Spy 到 Core 的桥接
+**举个例子**，假设你写了一个模块，想 mock `getUser` 的返回值：
 
 ```java
-// Spy 内部维护了一个 namespace → SpyHandler 的映射
-private static final ConcurrentHashMap<String, SpyHandler> namespaceSpyHandlerMap = new ConcurrentHashMap<>();
-
-// Core 启动时注册（JvmSandbox.init → SpyUtils.init）
-public static void init(String namespace, SpyHandler spyHandler) {
-    namespaceSpyHandlerMap.putIfAbsent(namespace, spyHandler);
-}
-
-// spyMethodOnBefore 中的转发逻辑
-public static Ret spyMethodOnBefore(Object[] args, String namespace, int listenerId, ...) {
-    SpyHandler handler = namespaceSpyHandlerMap.get(namespace);
-    if (handler == null) return Ret.RET_NONE;
-    return handler.handleOnBefore(listenerId, ...);  // 转发给 EventListenerHandler
+// 你的模块代码
+public void onEvent(Event event) {
+    if (event instanceof BeforeEvent) {
+        // 不让原方法执行，直接返回 "mock-user"
+        ProcessControlException.throwReturnImmediately("mock-user");
+    }
 }
 ```
 
-> `SpyHandler` 接口定义在 `sandbox-spy` 中，实现类 `EventListenerHandler` 在 `sandbox-core` 中。这是典型的**依赖倒置**——接口在底层，实现在上层。
+那么整个链路是：
+
+```
+UserService.getUser(1)
+  → 增强字节码调 Spy.spyMethodOnBefore(...)
+    → Spy 转发给 EventListenerHandler
+      → Handler 调你的模块 onEvent()
+        → 你抛出 ProcessControlException(RETURN, "mock-user")
+      → Handler 捕获异常，返回 Ret(state=1, respond="mock-user")
+    → Spy 把这个 Ret 返回给字节码
+  → 字节码检查 ret.state == 1 → 直接 return "mock-user"
+  → db.query(1) 根本没被执行！
+```
+
+### 4.6 Spy 包名为什么以 `java.` 开头？
+
+```java
+package java.com.alibaba.jvm.sandbox.spy;  // ← 注意 java. 开头
+```
+
+这不是拼错了。在阿里内部的 CloudEngine 环境中，自定义 ClassLoader 有个限制：**只能向上查找 `java.` 开头的包**。如果 Spy 的包名是 `com.alibaba.jvm.sandbox.spy`，在那个环境下就找不到了。所以故意加了 `java.` 前缀，让它在任何环境下都能被找到。
+
+### 4.7 防递归——SelfCallBarrier 为什么必须存在
+
+考虑这个场景：
+
+```
+1. UserService.getUser() 被增强了
+2. getUser() 被调用 → 触发 Spy.spyMethodOnBefore()
+3. Spy 转发给 EventListenerHandler
+4. Handler 内部调了 logger.info("收到事件")
+5. 但 logger.info() 也被增强了！→ 又触发 Spy.spyMethodOnBefore()
+6. Spy 又转发给 Handler
+7. Handler 内部又调 logger.info()
+8. → 无限循环 → StackOverflowError！
+```
+
+`SelfCallBarrier` 在**步骤5**处解决了这个问题：
+
+```
+5. logger.info() 被增强 → 调 Spy.spyMethodOnBefore()
+   → Spy 先检查：当前线程在不在我的"正在处理"名单里？
+   → 在！（步骤2已经标记了）
+   → 直接返回 Ret(state=0)，不转发给 Handler
+   → 链路中断，不会递归
+```
+
+**具体实现**不是用 ThreadLocal，而是用了一个 512 格的数组 + 链表：
+
+```
+想象一个 512 格的储物柜：
+  - 线程来了，用 thread.hashCode() % 512 算出格子号（比如第 37 格）
+  - 往第 37 格的链表里挂一个节点，表示"我正在处理"
+  - 下次这个线程再进来，先查第 37 格的链表，发现自己已经在里面了 → 跳过
+  - 处理完毕，从链表里删掉节点
+
+  每个格子有一把小锁（ReentrantLock），只锁一个格子，512 个格子互不影响。
+```
+
+### 4.8 完整链路图（把上面的所有内容串起来）
+
+```
+你的应用代码
+──────────────────────────────────────────
+UserService.getUser(1) 被调用
+
+  │ ① 增强后的字节码在方法开头插入了 Spy 调用
+  ▼
+Spy.spyMethodOnBefore(args, "default", 1001, ...)    [住在3楼 Bootstrap]
+  │
+  │ ② 防递归检查：这个线程是不是已经在处理了？
+  │    - 是 → 直接返回 Ret(0)，不往下走
+  │    - 否 → 继续
+  │
+  │ ③ 查 Map：namespace="default" → 找到 EventListenerHandler
+  ▼
+EventListenerHandler.handleOnBefore(1001, args, ...)  [住在隔壁楼 SandboxCL]
+  │
+  │ ④ 根据 listenerId=1001 找到你注册的 EventListener
+  │ ⑤ 构建 BeforeEvent 对象（复用的，不是 new 的）
+  ▼
+你的模块.onEvent(beforeEvent)                          [住在模块楼 ModuleCL]
+  │
+  │ ⑥ 你的业务逻辑（记日志 / mock返回值 / 抛异常）
+  │    - 如果你什么都不做 → Handler 返回 Ret(state=0)
+  │    - 如果你调了 throwReturnImmediately("mock") → Handler 返回 Ret(state=1, "mock")
+  │    - 如果你调了 throwThrowsImmediately(ex) → Handler 返回 Ret(state=2, ex)
+  ▼
+Spy 把 Ret 返回给增强后的字节码
+  │
+  │ ⑦ 字节码检查 ret.state：
+  │    - state=0 → 继续执行原方法 db.query(1)
+  │    - state=1 → 直接 return "mock"，跳过 db.query(1)
+  │    - state=2 → 直接 throw ex，跳过 db.query(1)
+  ▼
+方法结束
+```
+
+> **面试口述**：「Spy 是 JVM-Sandbox 的核心桥梁。因为被增强的应用类和 Sandbox Core 在不同的 ClassLoader 中互相看不见，所以需要一个双方都能看到的中间人。Spy 被放入 BootstrapClassLoader——这是所有 ClassLoader 的祖先，对所有人可见。ASM 在目标方法中插入的不是对 Sandbox Core 的调用，而是对 Spy 的静态方法调用。Spy 内部维护了一个 namespace 到 SpyHandler 的 Map，把调用转发给 SandboxClassLoader 中的 EventListenerHandler。Handler 处理完后返回一个 Ret 对象，Spy 把 Ret 带回给字节码，字节码根据 Ret.state 决定是继续执行原方法、直接返回、还是抛异常。同时 Spy 还内置了 SelfCallBarrier 防递归机制，防止 Sandbox 自己触发的方法调用导致无限循环。」
 
 ---
 
