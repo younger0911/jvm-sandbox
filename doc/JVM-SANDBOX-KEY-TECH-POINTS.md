@@ -21,8 +21,9 @@
 - [十二、Native 方法增强策略](#十二native-方法增强策略)
 - [十三、HTTP 管控体系](#十三http-管控体系)
 - [十四、高层 API——EventWatchBuilder 与 AdviceListener](#十四高层-apieventwatchbuilder-与-advicelistener)
-- [十五、设计模式总结](#十五设计模式总结)
-- [十六、面试高频问题与回答要点](#十六面试高频问题与回答要点)
+- [十五、异步线程与上下文传递](#十五异步线程与上下文传递)
+- [十六、设计模式总结](#十六设计模式总结)
+- [十七、面试高频问题与回答要点](#十七面试高频问题与回答要点)
 
 ---
 
@@ -1628,7 +1629,243 @@ advice.attach(myObj)                 // 附加自定义数据（跨 before/after
 
 ---
 
-## 十五、设计模式总结
+## 十五、异步线程与上下文传递
+
+### 15.1 先搞清一个问题：Sandbox 的上下文绑定在哪里？
+
+Sandbox 的事件处理有**三层上下文**，全部绑定在 **ThreadLocal** 上：
+
+```
+┌───────────────────────────────────────────────────────────┐
+│  第一层：EventProcessor.Process（Core 层）                 │
+│  位置：EventProcessor.processRef = ThreadLocal<Process>    │
+│  内容：invokeId 栈、SingleEventFactory、ignoreProcess 标记  │
+│  作用：跟踪方法嵌套调用的 processId/invokeId 配对           │
+├───────────────────────────────────────────────────────────┤
+│  第二层：AdviceAdapterListener.OpStack（API 层）           │
+│  位置：opStackRef = ThreadLocal<OpStack>                   │
+│  内容：Advice 对象栈、top/parent 链路、attachment 附件      │
+│  作用：把原始 Event 翻译成高层的 Advice，维护调用链          │
+├───────────────────────────────────────────────────────────┤
+│  第三层：SelfCallBarrier（Spy 层）                         │
+│  位置：Spy 中的 512 桶链表                                  │
+│  内容：当前线程是否正在处理事件                               │
+│  作用：防递归                                              │
+└───────────────────────────────────────────────────────────┘
+```
+
+**关键结论：所有上下文都绑定在当前线程上。** 这意味着——
+
+### 15.2 异步线程会发生什么？（用具体例子说明）
+
+假设你增强了 `OrderService.createOrder()`，想记录它的入参和返回值：
+
+```java
+public class OrderService {
+    public Order createOrder(String userId) {
+        // ... 业务逻辑 ...
+        return order;
+    }
+}
+```
+
+**同步调用没问题**：
+
+```
+线程 T1:
+  createOrder("user-1") 
+    → BEFORE: T1 的 ThreadLocal 里 push invokeId=1001
+    → 方法执行
+    → RETURN: T1 的 ThreadLocal 里 pop invokeId=1001 ✅ 配对成功
+```
+
+**但如果业务代码里有异步**：
+
+```java
+public Order createOrder(String userId) {
+    CompletableFuture.runAsync(() -> {
+        // 异步线程 T2 里执行
+        auditService.log(userId);   // 如果 auditService.log 也被增强了
+    });
+    return order;
+}
+```
+
+```
+线程 T1:
+  createOrder() → BEFORE: push invokeId=1001 到 T1 的 ThreadLocal
+
+线程 T2 (异步):
+  auditService.log() → BEFORE: push invokeId=1002 到 T2 的 ThreadLocal
+                                                       ↑
+                    T2 有自己的 ThreadLocal，里面是空的！
+                    所以 T2 的 processId = 1002（不是 1001）
+                    T1 和 T2 的调用链是断开的！
+```
+
+**结论：Sandbox 原生不支持跨线程的上下文自动传递。** 异步线程里触发的事件有自己独立的 processId，和父线程的调用链没有关联。
+
+### 15.3 为什么 Sandbox 不做跨线程传递？
+
+这是**有意为之**的设计决策，不是 bug：
+
+| 原因 | 说明 |
+|------|------|
+| **性能** | 跨线程传递需要拦截 `Thread.start()`、线程池的 `execute()`/`submit()` 等，增加大量增强点 |
+| **安全** | ThreadLocal 的值如果被错误地传到了线程池的复用线程，会造成上下文"串台"（脏数据） |
+| **通用性** | Java 的异步模型太多（Thread、Executor、ForkJoinPool、CompletableFuture、Reactor、Coroutine…），不可能全覆盖 |
+| **职责** | Sandbox 定位是底层 AOP 框架，提供工具而不是业务策略 |
+
+### 15.4 那实际项目中怎么解决？（三种方案）
+
+#### 方案一：在 before 中手动传递（最常用）
+
+在 BEFORE 事件中，把需要的上下文存到一个你自己管理的地方：
+
+```java
+// 你的 Sandbox 模块
+private static final InheritableThreadLocal<Map<String, Object>> context 
+    = new InheritableThreadLocal<Map<String, Object>>() {
+        @Override
+        protected Map<String, Object> initialValue() {
+            return new HashMap<>();
+        }
+        @Override
+        protected Map<String, Object> childValue(Map<String, Object> parent) {
+            return new HashMap<>(parent);  // 子线程继承父线程的上下文
+        }
+    };
+
+@Override
+protected void before(Advice advice) {
+    // 把需要传递的信息存进 InheritableThreadLocal
+    context.get().put("traceId", generateTraceId());
+    context.get().put("startTime", System.currentTimeMillis());
+}
+
+@Override
+protected void afterReturning(Advice advice) {
+    // 在同一线程中取出来
+    String traceId = (String) context.get().get("traceId");
+    long cost = System.currentTimeMillis() - (long) context.get().get("startTime");
+}
+```
+
+> `InheritableThreadLocal` 会在创建**子线程**时自动将父线程的值复制过去。但注意：**对线程池无效**（线程池里的线程是复用的，不是新创建的）。
+
+#### 方案二：拦截线程池提交点（适用于线程池场景）
+
+增强 `ThreadPoolExecutor.execute()` 或 `ExecutorService.submit()`，在提交任务时"搭车"传递上下文：
+
+```java
+// 增强 ThreadPoolExecutor.execute(Runnable command)
+@Override
+protected void before(Advice advice) {
+    Runnable originalTask = (Runnable) advice.getParameterArray()[0];
+    
+    // 捕获当前线程的上下文
+    Map<String, Object> snapshot = captureCurrentContext();
+    
+    // 把原始任务包装一层，在执行时恢复上下文
+    Runnable wrappedTask = () -> {
+        restoreContext(snapshot);
+        try {
+            originalTask.run();
+        } finally {
+            clearContext();
+        }
+    };
+    
+    // 替换提交的任务
+    advice.changeParameter(0, wrappedTask);
+}
+```
+
+> 这就是阿里开源的 [Transmittable ThreadLocal (TTL)](https://github.com/alibaba/transmittable-thread-local) 的核心思路。在 Sandbox 模块中可以配合 TTL 使用。
+
+#### 方案三：用 Advice 的 attachment 在同线程内传递
+
+Sandbox 的 `Advice` 对象提供了 `attach()`/`attachment()` 方法，可以在 `before` 和 `afterReturning`/`afterThrowing` 之间传递数据：
+
+```java
+@Override
+protected void before(Advice advice) {
+    // 在 before 中存数据
+    advice.attach(System.currentTimeMillis());
+}
+
+@Override
+protected void afterReturning(Advice advice) {
+    // 在 afterReturning 中取出来
+    long startTime = advice.attachment();
+    long cost = System.currentTimeMillis() - startTime;
+    System.out.println("方法耗时: " + cost + "ms");
+}
+```
+
+> `attachment` 是绑定在 Advice 对象上的（不是 ThreadLocal），同一次方法调用的 before 和 after 共享同一个 Advice 实例。但它**只在同一线程内有效**，因为 Advice 本身是 ThreadLocal 栈里管理的。
+
+### 15.5 Advice 调用链——同线程内的"父子关系"
+
+虽然 Sandbox 不能跨线程传递上下文，但**同一线程内的嵌套调用**，Advice 是有父子关系的：
+
+```java
+// AdviceAdapterListener.switchEvent() BEFORE 分支的源码逻辑：
+if (opStack.isEmpty()) {
+    top = parent = advice;    // 栈空 → 这是顶层调用
+} else {
+    parent = opStack.peek().advice;   // 栈不空 → 父亲是栈顶
+    top = parent.getProcessTop();     // 顶层是最早的那个
+}
+advice.applyBefore(top, parent);
+```
+
+```
+线程 T1 中：
+
+A() 调用 → before(adviceA)
+  │         adviceA.top = adviceA      adviceA.parent = adviceA  (顶层)
+  │
+  ├── B() 调用 → before(adviceB)
+  │              adviceB.top = adviceA  adviceB.parent = adviceA  (B的爹是A)
+  │
+  └── C() 调用 → before(adviceC)
+                 adviceC.top = adviceA  adviceC.parent = adviceA  (C的爹也是A)
+```
+
+你可以在模块中这样用：
+
+```java
+@Override
+protected void before(Advice advice) {
+    if (advice.isProcessTop()) {
+        // 我是顶层入口方法（比如 Controller 层）
+        advice.attach("这是入口的上下文数据");
+    } else {
+        // 我是内层方法（比如 Service 层）
+        Advice topAdvice = advice.getProcessTop();
+        String data = topAdvice.attachment();  // ★ 从顶层拿到上下文！
+    }
+}
+```
+
+> **面试口述**：「Sandbox 的 Advice 通过 top/parent 指针维护了同线程内的调用链。你可以从任何内层方法的 Advice 通过 getProcessTop() 拿到入口方法的 Advice，从而获取入口方法 attach 的数据。但这只限于同一个线程——跨线程时 ThreadLocal 是隔离的。」
+
+### 15.6 总结对比
+
+| 场景 | Sandbox 原生支持？ | 解决方案 |
+|------|-------------------|---------|
+| 同方法内 before→after 传数据 | ✅ 支持 | `advice.attach()` / `advice.attachment()` |
+| 同线程嵌套调用 A→B→C 传数据 | ✅ 支持 | `advice.getProcessTop().attachment()` |
+| 父线程→新建子线程 | ⚠️ 部分 | 用 `InheritableThreadLocal` 自己维护 |
+| 父线程→线程池异步任务 | ❌ 不支持 | 增强线程池提交点 + 包装 Runnable，或用 TTL |
+| CompletableFuture/Reactor 等 | ❌ 不支持 | 增强对应 API 的提交点，或用 TTL Agent |
+
+> **面试口述**：「JVM-Sandbox 的所有事件上下文（invokeId 栈、Advice 对象、事件工厂）都绑定在 ThreadLocal 上，天然不支持跨线程传递。这是有意为之——异步模型太多，框架层面没法通用解决。实际项目中，同线程内用 Advice 的 attach/attachment 和 top/parent 调用链传递数据；跨线程场景需要自己增强线程池的 execute/submit 方法，在任务提交时捕获上下文、在任务执行时恢复。阿里的 TTL 框架就是做这件事的，可以和 Sandbox 模块配合使用。」
+
+---
+
+## 十六、设计模式总结
 
 | 设计模式 | 使用位置 | 具体实现 |
 |---------|---------|---------|
@@ -1646,7 +1883,7 @@ advice.attach(myObj)                 // 附加自定义数据（跨 before/after
 
 ---
 
-## 十六、面试高频问题与回答要点
+## 十七、面试高频问题与回答要点
 
 ### Q1: JVM-Sandbox 如何实现无侵入的数据采集？
 
